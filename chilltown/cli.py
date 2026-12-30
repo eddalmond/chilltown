@@ -168,6 +168,59 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_agent(args: argparse.Namespace) -> int:
+    """Run a tool-calling loop against a working directory."""
+    from . import agent as agent_mod
+
+    cfg = config_mod.load(args.config)
+    backend = make_backend(
+        cfg.get("backend", "llama"),
+        cfg.get("url", "http://127.0.0.1:8086"),
+        cfg.get("model", ""),
+        timeout=float(cfg.get("timeout_s", 600)),
+        extra=cfg.get("extra") or {},
+    )
+
+    prompt = args.prompt
+    if prompt == "-":
+        prompt = sys.stdin.read()
+
+    print(f"chilltown agent — working dir {args.dir}")
+    print(f"  model: {backend.name} @ {backend.url}")
+    print(f"  budget: {args.max_steps} steps, {args.max_tokens} tokens/turn")
+    print()
+
+    def on_step(step: int, name: str, tool_args: dict, result: str) -> None:
+        shown = tool_args.get("path") or tool_args.get("command") or ""
+        first = (result or "").splitlines()[0][:70] if result else ""
+        print(f"  [{step}] {name}({str(shown)[:50]}) -> {first}")
+
+    try:
+        res = agent_mod.run_agent(
+            backend.chat,
+            prompt,
+            working_dir=args.dir,
+            system=args.system or "",
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            on_step=on_step,
+        )
+    except agent_mod.AgentError as e:
+        print(f"agent failed: {e}", file=sys.stderr)
+        return 1
+
+    print()
+    print("--- diff ---")
+    print(res["diff"] or "(no changes)")
+    print()
+    print(f"--- summary ({res['steps']} steps) ---")
+    print(res["output"] or "(no summary)")
+    print()
+    print(f"scratch tree kept at: {res['scratch']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="chilltown", description="ChillTown queue server")
     ap.add_argument("--version", action="version", version=f"chilltown {__version__}")
@@ -189,6 +242,19 @@ def main(argv: list[str] | None = None) -> int:
     jobs_p.add_argument("--state")
     jobs_p.add_argument("--limit", type=int, default=20)
     jobs_p.set_defaults(func=cmd_jobs)
+
+    agent_p = sub.add_parser(
+        "agent",
+        help="run a tool-calling agent loop against a scratch copy of a directory",
+    )
+    agent_p.add_argument("prompt", help="task for the model, or '-' to read stdin")
+    agent_p.add_argument("--dir", default=".", help="working directory to copy and edit")
+    agent_p.add_argument("--config")
+    agent_p.add_argument("--system", help="override the system prompt")
+    agent_p.add_argument("--max-steps", type=int, default=12)
+    agent_p.add_argument("--max-tokens", type=int, default=2048)
+    agent_p.add_argument("--temperature", type=float, default=0.2)
+    agent_p.set_defaults(func=cmd_agent)
 
     args = ap.parse_args(argv)
     if not getattr(args, "func", None):

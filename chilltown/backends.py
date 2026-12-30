@@ -91,6 +91,15 @@ class Backend:
     ) -> Iterator[StreamEvent]:
         raise NotImplementedError
 
+    def chat(self, messages: list[dict], tools: list[dict] | None = None,
+             max_tokens: int = 2048, temperature: float = 0.2) -> dict:
+        """One non-streaming turn, for agent mode.
+
+        Returns an OpenAI-shaped assistant message dict, with `_prompt_tokens`
+        set so the caller can track context growth.
+        """
+        raise NotImplementedError
+
 
 class LlamaBackend(Backend):
     """llama.cpp / any OpenAI-compatible server."""
@@ -170,6 +179,51 @@ class LlamaBackend(Backend):
             # Some servers just close the stream.
             yield StreamEvent(done=True)
 
+    def chat(self, messages: list[dict], tools: list[dict] | None = None,
+             max_tokens: int = 2048, temperature: float = 0.2) -> dict:
+        payload: dict = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        if self.model:
+            payload["model"] = self.model
+        if not self.extra.get("reasoning"):
+            payload.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+        payload.update(self.extra)
+
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self.url + "/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise BackendError(f"HTTP {e.code} from {self.name}: {detail}") from e
+        except urllib.error.URLError as e:
+            raise BackendError(f"cannot reach {self.name} at {self.url}: {e}") from e
+
+        choices = obj.get("choices") or []
+        if not choices:
+            raise BackendError(f"{self.name} returned no choices: {json.dumps(obj)[:300]}")
+        msg = choices[0].get("message") or {}
+        usage = obj.get("usage") or {}
+        msg["_prompt_tokens"] = usage.get("prompt_tokens")
+        msg.setdefault("content", "")
+        return msg
+
 
 class OllamaBackend(Backend):
     """Ollama's native /api/chat streaming endpoint."""
@@ -232,6 +286,50 @@ class OllamaBackend(Backend):
                 if obj.get("done"):
                     return
             yield StreamEvent(done=True)
+
+    def chat(self, messages: list[dict], tools: list[dict] | None = None,
+             max_tokens: int = 2048, temperature: float = 0.2) -> dict:
+        # Ollama's native API accepts OpenAI-shaped `messages` and `tools`, but
+        # omits tool_call ids; synthesise one so the agent loop stays uniform.
+        payload: dict = {
+            "model": self.model or "gemma4:e4b-it-q4_K_M",
+            "messages": messages,
+            "stream": False,
+            "options": {"num_predict": max_tokens, "temperature": temperature},
+        }
+        if tools:
+            payload["tools"] = tools
+        payload.update(self.extra)
+
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self.url + "/api/chat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise BackendError(f"HTTP {e.code} from {self.name}: {detail}") from e
+        except urllib.error.URLError as e:
+            raise BackendError(f"cannot reach {self.name} at {self.url}: {e}") from e
+
+        if obj.get("error"):
+            raise BackendError(f"ollama: {obj['error']}")
+
+        msg = obj.get("message") or {}
+        for i, call in enumerate(msg.get("tool_calls") or []):
+            call.setdefault("id", f"ollama_{i}")
+        msg["_prompt_tokens"] = obj.get("prompt_eval_count")
+        msg.setdefault("content", "")
+        return msg
 
 
 def make_backend(kind: str, url: str, model: str = "", timeout: float = 600.0,

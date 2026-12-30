@@ -1,0 +1,397 @@
+"""Agent mode: a tool-calling loop over a working directory.
+
+M1 ChillTown is a *question* queue: one prompt in, one text answer out, no side
+effects. Agent mode is the other thing: the model reads and edits files, runs
+commands, and iterates until the task is done.
+
+The loop is deliberately boring and deliberately bounded:
+
+  * Tools are restricted to a single working directory. Paths are resolved and
+    checked, so ``../../etc/passwd`` is refused rather than clamped.
+  * Every write is applied to a *scratch copy* of the working directory, never
+    the original. At the end you get a unified diff and the scratch tree; you
+    decide what lands.
+  * ``run_shell`` runs with the scratch directory as cwd and a hard timeout. It
+    is not a sandbox -- it can reach the network and the wider filesystem. Treat
+    a job's shell access as "the model may run commands as this user".
+  * Step and token budgets are hard stops, not guidelines. The failure mode we
+    actually measured on a 30 GB box was context exhaustion at 4-6k tokens, so
+    the loop also watches prompt size and stops before the wall.
+
+The tool-call protocol is the OpenAI one (llama.cpp and Ollama both speak it),
+which means this works against anything ChillTown already supports.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+# --- tool definitions -------------------------------------------------------
+# Kept in OpenAI function-calling shape. Descriptions matter more than they look:
+# the model's tool choice is driven by these strings, and "path" being described
+# as relative-to-the-working-directory is what stops it inventing absolute paths.
+
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "List files and directories in a directory, relative to the working directory. Use this first to see what exists.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path relative to the working directory. Use '.' for the root.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file, relative to the working directory. Returns numbered lines.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to the working directory.",
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "description": "Maximum lines to return. Default 400.",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file, relative to the working directory. Provide the complete file content, not a patch.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to the working directory.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete file content.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_shell",
+            "description": "Run a shell command in the working directory and return its output. Use this to run tests and verify your work.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to run.",
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "Timeout in seconds. Default 120.",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+DEFAULT_SYSTEM = (
+    "You are a careful software engineer working in a repository. "
+    "You have tools to list directories, read files, write files and run shell commands. "
+    "All paths are relative to the working directory. "
+    "Work step by step: inspect before editing, then verify your change by running "
+    "tests or the code. When the task is complete, reply with a short summary and "
+    "call no more tools. Never claim something works without having run it."
+)
+
+
+class AgentError(RuntimeError):
+    """The loop could not continue (budget exhausted, bad tool call, etc.)."""
+
+
+class Workspace:
+    """A scratch copy of a directory, with path-confined file tools."""
+
+    def __init__(self, source: Path, scratch: Path):
+        self.source = source.resolve()
+        self.root = scratch.resolve()
+        self.tool_calls: list[dict[str, Any]] = []
+
+    # -- path handling ---------------------------------------------------
+
+    def resolve(self, rel: str) -> Path:
+        """Resolve a relative path inside the workspace, refusing escapes."""
+        if not rel or not isinstance(rel, str):
+            raise AgentError("path must be a non-empty string")
+        rel = rel.strip()
+
+        # Models commonly emit a leading slash or a tilde. Neither is meaningful
+        # here, and both previously produced a literal '~' directory on this box.
+        if rel.startswith("~"):
+            raise AgentError(
+                f"path {rel!r} starts with '~'; use a path relative to the working directory"
+            )
+        rel = rel.lstrip("/")
+
+        target = (self.root / rel).resolve()
+        if target != self.root and self.root not in target.parents:
+            raise AgentError(f"path {rel!r} escapes the working directory")
+        return target
+
+    # -- tools -----------------------------------------------------------
+
+    def list_dir(self, path: str = ".") -> str:
+        d = self.resolve(path)
+        if not d.exists():
+            raise AgentError(f"no such directory: {path}")
+        if not d.is_dir():
+            raise AgentError(f"not a directory: {path}")
+        entries = []
+        for p in sorted(d.iterdir(), key=lambda x: (x.is_file(), x.name)):
+            if p.name in (".git", "__pycache__", "node_modules", ".venv"):
+                continue
+            entries.append(p.name + ("/" if p.is_dir() else ""))
+        if not entries:
+            return "(empty)"
+        return "\n".join(entries)
+
+    def read_file(self, path: str, max_lines: int = 400) -> str:
+        p = self.resolve(path)
+        if not p.exists():
+            raise AgentError(f"no such file: {path}")
+        if p.is_dir():
+            raise AgentError(f"{path} is a directory, not a file")
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            raise AgentError(f"cannot read {path}: {e}")
+        lines = text.splitlines()
+        shown = lines[:max_lines]
+        out = "\n".join(f"{i + 1}|{l}" for i, l in enumerate(shown))
+        if len(lines) > max_lines:
+            out += f"\n... ({len(lines) - max_lines} more lines)"
+        return out or "(empty file)"
+
+    def write_file(self, path: str, content: str) -> str:
+        p = self.resolve(path)
+        existed = p.exists()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        except OSError as e:
+            raise AgentError(f"cannot write {path}: {e}")
+        verb = "overwrote" if existed else "created"
+        return f"{verb} {path} ({len(content)} bytes)"
+
+    def run_shell(self, command: str, timeout_s: int = 120) -> str:
+        timeout_s = max(1, min(int(timeout_s), 600))
+        try:
+            r = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(self.root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            raise AgentError(f"command timed out after {timeout_s}s")
+        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        out = out.strip()
+        if len(out) > 4000:
+            out = out[:4000] + "\n... (truncated)"
+        return f"exit {r.returncode}\n{out}" if out else f"exit {r.returncode}"
+
+    def dispatch(self, name: str, args: dict[str, Any]) -> str:
+        if name == "list_dir":
+            return self.list_dir(args.get("path", "."))
+        if name == "read_file":
+            return self.read_file(args.get("path", ""), int(args.get("max_lines") or 400))
+        if name == "write_file":
+            return self.write_file(args.get("path", ""), args.get("content", ""))
+        if name == "run_shell":
+            return self.run_shell(args.get("command", ""), int(args.get("timeout_s") or 120))
+        raise AgentError(f"unknown tool: {name}")
+
+    # -- diff ------------------------------------------------------------
+
+    def diff(self) -> str:
+        """Unified diff between the source tree and the scratch tree."""
+        out: list[str] = []
+        src_files = self._files(self.source)
+        dst_files = self._files(self.root)
+        for rel in sorted(src_files | dst_files):
+            a = self.source / rel
+            b = self.root / rel
+            a_lines = a.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if a.exists() else []
+            b_lines = b.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if b.exists() else []
+            if a_lines == b_lines:
+                continue
+            out.extend(
+                difflib.unified_diff(
+                    a_lines,
+                    b_lines,
+                    fromfile=f"a/{rel}" if a.exists() else "/dev/null",
+                    tofile=f"b/{rel}" if b.exists() else "/dev/null",
+                )
+            )
+        return "".join(out)
+
+    @staticmethod
+    def _files(root: Path) -> set[str]:
+        found: set[str] = set()
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", "node_modules", ".venv")]
+            for fn in filenames:
+                found.add(str(Path(dirpath, fn).relative_to(root)))
+        return found
+
+
+def make_scratch(source: Path) -> Path:
+    """Copy `source` to a temp dir. Returns the scratch root."""
+    tmp = Path(tempfile.mkdtemp(prefix="chilltown-agent-"))
+    shutil.copytree(
+        source,
+        tmp / "work",
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", ".venv"),
+    )
+    return tmp / "work"
+
+
+def run_agent(
+    chat,
+    prompt: str,
+    *,
+    working_dir: str | Path,
+    system: str = "",
+    max_steps: int = 12,
+    max_prompt_tokens: int = 4096,
+    max_tokens: int = 2048,
+    temperature: float = 0.2,
+    on_step=None,
+) -> dict[str, Any]:
+    """Run a tool-calling loop against a scratch copy of `working_dir`.
+
+    `chat` is a callable with the signature
+        chat(messages, tools=..., max_tokens=..., temperature=...) -> dict
+    returning an OpenAI-shaped assistant message, i.e.
+        {"content": "...", "tool_calls": [{"id": ..., "function": {"name": ..., "arguments": "..."}}]}
+
+    Returns a dict with: output, steps, diff, scratch, tool_calls, prompt_tokens.
+    """
+    source = Path(working_dir)
+    if not source.is_dir():
+        raise AgentError(f"working_dir is not a directory: {working_dir}")
+
+    workspace = Workspace(source, make_scratch(source))
+    messages: list[dict[str, Any]] = []
+    if system or DEFAULT_SYSTEM:
+        messages.append({"role": "system", "content": system or DEFAULT_SYSTEM})
+    messages.append({"role": "user", "content": prompt})
+
+    steps = 0
+    tool_calls_made: list[dict[str, Any]] = []
+    prompt_tokens_total = 0
+    final_text = ""
+
+    while steps < max_steps:
+        steps += 1
+        try:
+            msg = chat(
+                messages,
+                tools=TOOL_SPECS,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        except TypeError:
+            # Backend without tool support: fall back to plain chat.
+            msg = chat(messages, max_tokens=max_tokens, temperature=temperature)
+
+        prompt_tokens_total += (msg.get("_prompt_tokens") or 0)
+        calls = msg.get("tool_calls") or []
+        content = (msg.get("content") or "").strip()
+
+        if not calls:
+            final_text = content
+            break
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": calls,
+            }
+        )
+
+        for call in calls:
+            fn = call.get("function") or {}
+            name = fn.get("name", "")
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError:
+                args = {}
+                result = f"arguments were not valid JSON: {raw_args[:200]}"
+            else:
+                try:
+                    result = workspace.dispatch(name, args if isinstance(args, dict) else {})
+                except AgentError as e:
+                    # Tool errors go back to the model, not up the stack: it can
+                    # usually recover (wrong path, missing file) if it's told.
+                    result = f"error: {e}"
+
+            tool_calls_made.append({"step": steps, "tool": name, "args": args})
+            if on_step:
+                on_step(steps, name, args, result)
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or f"call_{steps}",
+                    "name": name,
+                    "content": result,
+                }
+            )
+
+        # Context guard: the loop accumulates file contents and tool output, and
+        # the box this was measured on wedged at 4-6k prompt tokens.
+        if prompt_tokens_total > max_prompt_tokens * max_steps // 4:
+            # Rough proxy for the live context; the caller can tighten this.
+            break
+
+    return {
+        "output": final_text,
+        "steps": steps,
+        "diff": workspace.diff(),
+        "scratch": str(workspace.root),
+        "tool_calls": tool_calls_made,
+        "prompt_tokens": prompt_tokens_total,
+        "messages": messages,
+    }

@@ -184,12 +184,84 @@ reaper_timeout_s: 3600
   answer in `reasoning_content` and leaves `content` empty. The backend sets
   `chat_template_kwargs.enable_thinking: false` unless asked otherwise.
 
+## Agent mode
+
+A queue job is one prompt in, one answer out. `chilltown agent` is the other
+thing: the model gets tools and iterates until the task is done.
+
+```bash
+chilltown agent "the tests are failing — find out why and fix it" --dir ~/code/project
+```
+
+The loop exposes four tools — `list_dir`, `read_file`, `write_file`, `run_shell`
+— and is bounded by `--max-steps` (default 12) and `--max-tokens` per turn.
+
+**It never edits your directory.** The working directory is copied to a scratch
+tree, all tool calls are confined to that copy (paths are resolved and checked, so
+`../../etc/passwd` is refused), and you get a unified diff at the end. You decide
+what lands. The scratch tree is kept and its path printed.
+
+```
+  [1] list_dir(.) -> maths.py test_maths.py
+  [2] read_file(maths.py) -> 1|def average(nums):
+  [5] run_shell(python -m unittest test_maths -v 2>&1) -> exit 1
+  [6] write_file(maths.py) -> overwrote maths.py (85 bytes)
+  [7] run_shell(python -m unittest test_maths -v 2>&1) -> exit 0
+
+--- diff ---
+--- a/maths.py
++++ b/maths.py
+@@ -1,2 +1,4 @@
+ def average(nums):
+-    return sum(nums) / len(nums)
++    if not nums:
++        return 0
++    return sum(nums) / len(nums)
+```
+
+That was a real run on the 30 GB box: 8 steps, ~68 s, tests genuinely failed
+before and genuinely passed after.
+
+Two honest caveats:
+
+- **`run_shell` is not a sandbox.** It runs with the scratch directory as cwd and
+  a timeout, but it can reach the network and the wider filesystem. Treat a job's
+  shell access as "the model may run commands as this user".
+- **Context is the wall.** The loop carries file contents and tool output in the
+  prompt, so one or two medium files is the realistic ceiling. That is a property
+  of the hardware below, not of the loop.
+
+### Context size and why it is the wall
+
+On this box the limit is not free RAM — it's the shared GPU aperture (GTT).
+Measured at 41 layers, 23 KV heads, 256 head dim:
+
+**~943 KB of KV cache per token** (f16, K + V).
+
+Weights take 15.4 GB of the 24 GB GTT at `--n-cpu-moe 2`, leaving 8.6 GB:
+
+| context | KV | fits GTT? |
+|---------|----|-----------|
+| 8192    | 7.37 GB | yes (+1.2 GB) |
+| 12288   | 11.05 GB | no |
+| 16384   | 14.73 GB | no (-6.1 GB) |
+
+So **8192 is the ceiling at the current tuning**, and 16384 is not a bit more
+context — it is the thrash cliff. Moving MoE layers to CPU (a few GB of GTT freed)
+buys context at little speed cost — `--n-cpu-moe 4` measured 8.82 tok/s vs 8.99
+at 2 — but it is not free: more layers on CPU taps into the RAM budget instead.
+
+Free RAM and free GTT are separate budgets. You can have 26 GB RAM free and still
+be unable to raise `-c`, because the weights and KV both live in the same 24 GB
+aperture.
+
 ## Roadmap
 
 - [ ] Per-card priority ordering
 - [ ] Multiple backends / models side by side
 - [ ] Export a batch as JSON
 - [ ] systemd user unit in `install.sh`
+- [x] Agent mode (tool-calling loop, scratch tree + diff)
 
 ## Tests
 
