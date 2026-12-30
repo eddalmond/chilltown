@@ -46,10 +46,46 @@ large-context prompt processing is what wedges.
 So even at 12288 a prompt that fills the window costs ~2 min and then
 generates at ~0.3 tok/s. Practical working prompt: a few thousand tokens.
 
-## Consequence for ChillTown agent jobs
-Do not raise `context_tokens` past 12288. The real fix for long agent runs is
-to keep prompts small (search_files, read_file start_line, headroom warning),
-which is already in place.
+## Is prompt processing single-threaded? NO -- it is GPU-bound
+
+The earlier note in this file said prompt processing stalled on one core. That
+was wrong. Measured properly:
+
+- /proc/PID/task/* CPU deltas across one 4008-token prompt: **all 16 threads
+  did work** (0.4 s each) plus the main thread (4.8 s). Threading works.
+- But total CPU across 32.6 s of wall time was only **11.1 s = 0.3 cores**.
+  The server is not compute-bound on CPU; it is *waiting*.
+- /proc/PID/wchan during the request: `dma_fence_default_wait` and
+  `drm_syncobj_wait` for the whole run. Zero disk reads. Load 0.3.
+- gpu_busy_percent: **mean 91%, peak 99%** for the entire 33.6 s.
+
+So the iGPU (RDNA2, 8 CU) is the bottleneck. Every CPU-side knob is a no-op:
+
+| knob                    | prompt tok/s |
+|-------------------------|--------------|
+| baseline ncmoe=4 t=16   | 122.6 |
+| ncmoe=8                 | 117.2 |
+| ncmoe=12                | 108.2 |
+| threads=4               | 118.3 |
+| threads=8               | 117.8 |
+| threads=32              | 117.9 |
+| ubatch=256              | 117.6 |
+| ubatch=1024             | 121.0 |
+
+All within noise. More threads just queue behind the same GPU fence. Moving
+more MoE layers to CPU makes it slightly worse, not better -- the iGPU is not
+starved of work, it is saturated.
+
+**Answer to "can we use more than one core":** we already do. The limit is not
+cores, it is the 8-CU iGPU's throughput on these matmuls. The only things that
+would actually move prompt throughput are a discrete GPU, a smaller model, or
+fewer prompt tokens.
+
+## Practical consequence
+Keep prompts small. 4008 tokens costs ~33 s to ingest; 11715 tokens cost 118 s
+and then generate at 0.27 tok/s. The real fix for agent runs is fewer tokens in
+the window (edit_file, result caps, search-first), not more context.
+
 
 ## Bugs found while measuring
 1. `agent.py` loop guard used `max_prompt_tokens` (never passed by the worker,
