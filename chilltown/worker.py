@@ -98,7 +98,7 @@ class Worker:
     # -- job execution ---------------------------------------------------
 
     def _run_agent_job(self, job: dict) -> None:
-        """Run an agent job: tool-calling loop against a scratch copy of workdir.
+        """Run an agent job: tool-calling loop that edits workdir in place.
 
         The same fail-fast philosophy applies, but the thresholds differ from a
         single streaming completion: an agent job makes several turns, each of
@@ -173,7 +173,7 @@ class Worker:
             return
 
         if self._stop.is_set():
-            # Leave it done: the scratch tree and diff are still valid work.
+            # Leave it done: whatever was edited is already on disk.
             pass
 
         # A run that never edited anything is not a success. It used to be

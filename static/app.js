@@ -135,7 +135,6 @@ async function showDetail(id) {
   if (isAgent) {
     meta.push("agent");
     if (job.workdir) meta.push(job.workdir);
-    if (job.scratch) meta.push(`scratch: ${job.scratch}`);
   }
   if (job.tok_per_sec) meta.push(`${job.tok_per_sec} tok/s`);
   if (job.gen_tokens) meta.push(`${job.gen_tokens} tokens`);

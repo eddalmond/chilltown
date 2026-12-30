@@ -8,10 +8,12 @@ The loop is deliberately boring and deliberately bounded:
 
   * Tools are restricted to a single working directory. Paths are resolved and
     checked, so ``../../etc/passwd`` is refused rather than clamped.
-  * Every write is applied to a *scratch copy* of the working directory, never
-    the original. At the end you get a unified diff and the scratch tree; you
-    decide what lands.
-  * ``run_shell`` runs with the scratch directory as cwd and a hard timeout. It
+  * Writes go straight into the working directory -- what the model changes is
+    what you get. There is no scratch copy and no undo. The tree is
+    snapshotted before the first tool call so the board can still show a
+    unified diff, but that diff is a report, not a gate: the files really did
+    change. Use git (or your own backup) as the safety net.
+  * ``run_shell`` runs with the working directory as cwd and a hard timeout. It
     is not a sandbox -- it can reach the network and the wider filesystem. Treat
     a job's shell access as "the model may run commands as this user".
   * Step and token budgets are hard stops, not guidelines. The failure mode we
@@ -229,7 +231,14 @@ class AgentError(RuntimeError):
 
 
 class Workspace:
-    """A scratch copy of a directory, with path-confined file tools."""
+    """A working directory the agent may edit in place, with confined paths.
+
+    Edits land in the real directory -- not a scratch copy -- so the change is
+    there to review and commit. git is the diff; `Workspace.diff()` is still
+    available and still prints a unified diff, but it now has nothing to
+    compare against unless a snapshot was taken. See `run_agent` for how the
+    pre-run state is captured for the board.
+    """
 
     # Default slice for read_file. The model commonly batches several reads in
     # one turn (4 x read_file was enough to hit 11.7k tokens and kill the run),
@@ -241,10 +250,13 @@ class Workspace:
     # to truncate with a pointer than to lose the run to a context overflow.
     MAX_TOOL_RESULT_CHARS = 8000
 
-    def __init__(self, source: Path, scratch: Path, *, ticket_api: str = "",
-                 depth: int = 0, max_depth: int = 1, ticket_budget: int = 3):
+    def __init__(self, source: Path, scratch: Path | None = None, *,
+                 ticket_api: str = "", depth: int = 0, max_depth: int = 1,
+                 ticket_budget: int = 3):
         self.source = source.resolve()
-        self.root = scratch.resolve()
+        # Edits land in the real tree. `scratch` is kept as an optional second
+        # root for the legacy snapshot-diff path; in normal use root == source.
+        self.root = (scratch or source).resolve()
         self.tool_calls: list[dict[str, Any]] = []
         # Ticket creation: empty api_url means the tool is unavailable. Depth
         # limits how many agent-jobs-deep a job may spawn more agent jobs.
@@ -517,27 +529,58 @@ class Workspace:
 
     # -- diff ------------------------------------------------------------
 
-    def diff(self) -> str:
-        """Unified diff between the source tree and the scratch tree."""
+    def snapshot(self) -> dict[str, bytes]:
+        """Remember file contents so a diff can be produced after editing.
+
+        Edits now land in the real directory, so there is nothing on disk to
+        compare against afterwards. Snapshot the tree first; only the files
+        the agent can reach (same ignore list as `_files`) are kept, and the
+        bytes are held in memory for one run, not written anywhere.
+        """
+        snap: dict[str, bytes] = {}
+        for rel in self._files(self.root):
+            p = self.root / rel
+            try:
+                if p.stat().st_size <= 2_000_000:
+                    snap[rel] = p.read_bytes()
+            except OSError:
+                continue
+        return snap
+
+    def diff(self, before: dict[str, bytes] | None = None) -> str:
+        """Unified diff of the working tree against a pre-run snapshot.
+
+        With no snapshot (the legacy scratch path) falls back to comparing
+        source against root, which is what this always did.
+        """
+        if before is None:
+            before = self._snapshot_from(self.source)
         out: list[str] = []
-        src_files = self._files(self.source)
-        dst_files = self._files(self.root)
-        for rel in sorted(src_files | dst_files):
-            a = self.source / rel
-            b = self.root / rel
-            a_lines = a.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if a.exists() else []
-            b_lines = b.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if b.exists() else []
-            if a_lines == b_lines:
+        after = self.snapshot()
+        for rel in sorted(set(before) | set(after)):
+            a = (before.get(rel) or b"").decode("utf-8", "replace").splitlines(keepends=True)
+            b = (after.get(rel) or b"").decode("utf-8", "replace").splitlines(keepends=True)
+            if a == b:
                 continue
             out.extend(
                 difflib.unified_diff(
-                    a_lines,
-                    b_lines,
-                    fromfile=f"a/{rel}" if a.exists() else "/dev/null",
-                    tofile=f"b/{rel}" if b.exists() else "/dev/null",
+                    a, b,
+                    fromfile=f"a/{rel}" if before.get(rel) is not None else "/dev/null",
+                    tofile=f"b/{rel}" if after.get(rel) is not None else "/dev/null",
                 )
             )
         return "".join(out)
+
+    def _snapshot_from(self, root: Path) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        for rel in self._files(root):
+            p = root / rel
+            try:
+                if p.stat().st_size <= 2_000_000:
+                    snap[rel] = p.read_bytes()
+            except OSError:
+                continue
+        return snap
 
     @staticmethod
     def _files(root: Path) -> set[str]:
@@ -562,7 +605,13 @@ class Workspace:
 
 
 def make_scratch(source: Path) -> Path:
-    """Copy `source` to a temp dir. Returns the scratch root."""
+    """Copy `source` to a temp dir. Returns the scratch root.
+
+    DEPRECATED: agent jobs now edit their working directory in place, so this
+    is no longer called by `run_agent`. Kept for callers that still want an
+    isolated copy (and for the safety tests), but the scratch guarantee is
+    gone -- a job's writes are real writes.
+    """
     source = source.resolve()
     tmp = Path(tempfile.mkdtemp(prefix="chilltown-agent-"))
     scratch = tmp / "work"
@@ -606,12 +655,17 @@ def run_agent(
     ticket_budget: int = 3,
     context_tokens: int = 0,
 ) -> dict[str, Any]:
-    """Run a tool-calling loop against a scratch copy of `working_dir`.
+    """Run a tool-calling loop against `working_dir`, editing it in place.
 
     `chat` is a callable with the signature
         chat(messages, tools=..., max_tokens=..., temperature=...) -> dict
     returning an OpenAI-shaped assistant message, i.e.
         {"content": "...", "tool_calls": [{"id": ..., "function": {"name": ..., "arguments": "..."}}]}
+
+    Writes go straight into the working directory. The tree is snapshotted
+    before the first tool call and `diff` reports what changed, so the caller
+    still gets a diff for the board -- but it is a report, not a sandbox: the
+    files really did change.
 
     Returns a dict with: output, steps, diff, scratch, tool_calls, prompt_tokens.
     """
@@ -620,10 +674,11 @@ def run_agent(
         raise AgentError(f"working_dir is not a directory: {working_dir}")
 
     workspace = Workspace(
-        source, make_scratch(source),
+        source,
         ticket_api=ticket_api, depth=depth, max_depth=max_depth,
         ticket_budget=ticket_budget,
     )
+    before = workspace.snapshot()
     # Only offer create_ticket when there is an API to create it on; a tool the
     # model can see but can't use is worse than one it never sees.
     tools = TOOL_SPECS if ticket_api else [t for t in TOOL_SPECS
@@ -747,7 +802,7 @@ def run_agent(
     return {
         "output": final_text,
         "steps": steps,
-        "diff": workspace.diff(),
+        "diff": workspace.diff(before),
         "scratch": str(workspace.root),
         "tool_calls": tool_calls_made,
         "prompt_tokens": prompt_tokens_total,

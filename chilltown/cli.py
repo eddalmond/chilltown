@@ -218,7 +218,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
     print(f"--- summary ({res['steps']} steps) ---")
     print(res["output"] or "(no summary)")
     print()
-    print(f"scratch tree kept at: {res['scratch']}")
+    print(f"changes are in: {res['scratch']}")
     return 0
 
 
@@ -246,10 +246,10 @@ def main(argv: list[str] | None = None) -> int:
 
     agent_p = sub.add_parser(
         "agent",
-        help="run a tool-calling agent loop against a scratch copy of a directory",
+        help="run a tool-calling agent loop that edits a directory in place",
     )
     agent_p.add_argument("prompt", help="task for the model, or '-' to read stdin")
-    agent_p.add_argument("--dir", default=".", help="working directory to copy and edit")
+    agent_p.add_argument("--dir", default=".", help="working directory to edit in place")
     agent_p.add_argument("--config")
     agent_p.add_argument("--system", help="override the system prompt")
     agent_p.add_argument("--max-steps", type=int, default=12)

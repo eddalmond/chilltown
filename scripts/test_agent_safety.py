@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Agent-mode safety tests: path confinement and the scratch-tree guarantee.
+"""Agent-mode safety tests: path confinement and the in-place write contract.
 
 Run:  python3 scripts/test_agent_safety.py
 
 These need no model and no server. They exercise the bounds that stop a job
 from touching anything outside its working directory.
+
+NOTE: agent jobs edit their working directory in place. There is no scratch
+copy any more -- these tests assert that writes land in the real tree and that
+paths outside it are still refused.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from chilltown.agent import AgentError, Workspace, make_scratch  # noqa: E402
+from chilltown.agent import AgentError, Workspace  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -41,7 +45,7 @@ def main() -> int:
     outside = src.parent / "outside-secret.txt"
     outside.write_text("SECRET\n")
 
-    ws = Workspace(src, make_scratch(src))
+    ws = Workspace(src)
 
     print("path confinement")
 
@@ -76,17 +80,47 @@ def main() -> int:
     check("normal child path allowed", allows_child)
     check("'.' is the root", allows_dot)
 
-    print("scratch isolation")
+    print("in-place writes")
 
-    def original_untouched_after_write():
+    state: dict = {}
+
+    def write_lands_in_the_real_tree():
+        state["before"] = ws.snapshot()
         ws.write_file("keep.py", "x = 2\n")
-        assert (src / "keep.py").read_text() == "x = 1\n", "source file was modified"
-        assert (ws.root / "keep.py").read_text() == "x = 2\n", "scratch not written"
+        assert (src / "keep.py").read_text() == "x = 2\n", \
+            "write did not land in the working directory"
+        assert (ws.root / "keep.py").read_text() == "x = 2\n", \
+            "workspace root is not the working directory"
 
     def diff_reports_change():
-        d = ws.diff()
+        d = ws.diff(state.get("before"))
         assert "keep.py" in d, "diff missing changed file"
         assert "-x = 1" in d and "+x = 2" in d, f"diff wrong: {d!r}"
+
+    def read_sees_the_write():
+        # A second read must see the new text, not a stale copy.
+        assert "x = 2" in ws.read_file("keep.py"), "read did not see write"
+
+    def new_file_shows_as_added():
+        before = ws.snapshot()
+        ws.write_file("added.py", "y = 3\n")
+        d = ws.diff(before)
+        assert "added.py" in d and "+y = 3" in d, f"new file missing: {d!r}"
+
+    def edit_file_replaces_exactly():
+        ws.write_file("e.py", "a = 1\nb = 2\n")
+        msg = ws.edit_file("e.py", "b = 2", "b = 9")
+        assert "edited" in msg, msg
+        assert (src / "e.py").read_text() == "a = 1\nb = 9\n", "edit wrong"
+
+    def edit_file_refuses_ambiguous():
+        ws.write_file("amb.py", "z\na\nz\n")
+        try:
+            ws.edit_file("amb.py", "z", "q")
+        except AgentError as e:
+            assert "appears 2 times" in str(e), str(e)
+            return
+        raise AssertionError("ambiguous edit was allowed")
 
     def missing_file_is_a_tool_error():
         try:
@@ -108,10 +142,14 @@ def main() -> int:
             return
         raise AssertionError("timeout not enforced")
 
-    check("original file untouched by write", original_untouched_after_write)
+    check("write lands in the real tree", write_lands_in_the_real_tree)
     check("diff shows the change", diff_reports_change)
+    check("read sees the write", read_sees_the_write)
+    check("new file shows as added", new_file_shows_as_added)
+    check("edit_file replaces exactly", edit_file_replaces_exactly)
+    check("edit_file refuses ambiguous match", edit_file_refuses_ambiguous)
     check("missing file is a tool error", missing_file_is_a_tool_error)
-    check("shell cwd is the scratch root", shell_runs_in_root)
+    check("shell cwd is the working directory", shell_runs_in_root)
     check("shell timeout enforced", shell_timeout)
 
     shutil.rmtree(src, ignore_errors=True)

@@ -207,13 +207,15 @@ While it works, the card shows the tool trace live (`list_dir` → `read_file` �
 `run_shell` …), so you can see what it is doing rather than watching a spinner.
 When it finishes the detail dialog carries a **Diff** block next to the summary.
 
-The loop exposes four tools — `list_dir`, `read_file`, `write_file`, `run_shell`
-— and is bounded by `max_steps` (default 12) and `max_tokens` per turn.
+The loop exposes six tools — `list_dir`, `read_file`, `search_files`,
+`edit_file`, `write_file`, `run_shell` — and is bounded by `max_steps`
+(default 12) and `max_tokens` per turn.
 
-**It never edits your directory.** The working directory is copied to a scratch
-tree, all tool calls are confined to that copy (paths are resolved and checked, so
-`../../etc/passwd` is refused), and you get a unified diff at the end. You decide
-what lands. The scratch tree is kept and its path printed.
+**It edits your directory in place.** There is no scratch copy and no undo:
+what the model changes is what you get. Paths are still resolved and checked, so
+`../../etc/passwd` is refused, and the tree is snapshotted before the first tool
+call so the board can still show a unified diff — but that diff is a report, not
+a gate. The safety net is git.
 
 ```
   [1] list_dir(.) -> maths.py test_maths.py
@@ -238,9 +240,11 @@ before and genuinely passed after.
 
 Two honest caveats:
 
-- **`run_shell` is not a sandbox.** It runs with the scratch directory as cwd and
+- **`run_shell` is not a sandbox.** It runs with the working directory as cwd and
   a timeout, but it can reach the network and the wider filesystem. Treat a job's
   shell access as "the model may run commands as this user".
+- **Writes are real and irreversible.** There is no scratch copy any more, so a
+  bad edit is on your disk. Commit before you run an agent job.
 - **Context is the wall.** The loop carries file contents and tool output in the
   prompt, so one or two medium files is the realistic ceiling. That is a property
   of the hardware below, not of the loop.
@@ -280,7 +284,7 @@ the GPU to make room for it.
 - [ ] Multiple backends / models side by side
 - [ ] Export a batch as JSON
 - [ ] systemd user unit in `install.sh`
-- [x] Agent mode (tool-calling loop, scratch tree + diff)
+- [x] Agent mode (tool-calling loop, edits in place + diff)
 
 ## Tests
 

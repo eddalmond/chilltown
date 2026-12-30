@@ -254,10 +254,10 @@ class Store:
         steps: int | None = None,
         prompt_tokens: int | None = None,
     ) -> None:
-        """Mark an agent job failed, keeping the scratch tree for inspection.
+        """Mark an agent job failed, keeping the workdir for inspection.
 
-        Used when the loop ran but changed nothing -- the scratch dir still
-        holds whatever the model read, and `steps` shows how far it got.
+        Used when the loop ran but changed nothing. `steps` shows how far it
+        got and the workdir is recorded so the run can be inspected.
         """
         with self._lock:
             self._conn.execute(
