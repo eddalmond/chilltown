@@ -4,11 +4,17 @@
 Runs against 127.0.0.1 so is_lan() is true for the local calls; to exercise the
 "remote" path we call the App helpers directly with a public address.
 """
+import os
 import sys
-sys.path.insert(0, "/home/edd/clawd/projects/chilltown")
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chilltown.api import App, is_lan
 
-cfg = {"db": "/home/edd/.local/share/chilltown/chilltown.db", "url": "http://127.0.0.1:8086"}
+cfg = {
+    "db": os.path.join(tempfile.mkdtemp(prefix="chilltown-test-"), "test.db"),
+    "url": "http://127.0.0.1:8086",
+}
 app = App(cfg)
 app.agent_token = "secret-token"
 

@@ -62,7 +62,7 @@ def main() -> int:
 
     def refuses_tilde():
         try:
-            ws.resolve("~/clawd/SOUL.md")
+            ws.resolve("~/some-file.txt")
         except AgentError:
             return
         raise AssertionError("allowed ~ path")

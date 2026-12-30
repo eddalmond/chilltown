@@ -6,7 +6,8 @@ ncmoe=1) and asserts the job lands in `failed` with a thrash message rather
 than sitting in processing for five minutes.
 """
 import sys, tempfile, time
-sys.path.insert(0, "/home/edd/clawd/projects/chilltown")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from chilltown.backends import Backend, StreamEvent
 from chilltown.store import Store
