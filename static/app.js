@@ -37,18 +37,28 @@ function card(job) {
   const c = el("div", "card");
   c.dataset.state = job.state;
   c.dataset.id = job.id;
-  c.append(el("div", "title", job.title || `#${job.id}`));
+  const isAgent = (job.kind || "prompt") === "agent";
+  if (isAgent) c.classList.add("agent");
+
+  const titleRow = el("div", "title");
+  if (isAgent) titleRow.append(el("span", "badge", "agent"));
+  titleRow.append(document.createTextNode(job.title || `#${job.id}`));
+  c.append(titleRow);
 
   const meta = el("div", "meta");
   meta.append(el("span", "", `#${job.id}`));
   meta.append(el("span", "", age(job.created_at) + " ago"));
+  if (isAgent && job.workdir) {
+    const parts = job.workdir.split("/");
+    meta.append(el("span", "", parts[parts.length - 1] || job.workdir));
+  }
   if (job.state === "done" && job.tok_per_sec) {
     meta.append(el("span", "", `${job.tok_per_sec} tok/s`));
   }
   if (job.state === "processing" && job.gen_tokens) {
-    meta.append(el("span", "", `${job.gen_tokens} tok`));
+    meta.append(el("span", "", isAgent ? `${job.gen_tokens} steps` : `${job.gen_tokens} tok`));
   }
-  if (job.max_tokens) meta.append(el("span", "", `≤${job.max_tokens} tok`));
+  if (!isAgent && job.max_tokens) meta.append(el("span", "", `≤${job.max_tokens} tok`));
   c.append(meta);
 
   if (job.state === "processing") {
@@ -104,8 +114,29 @@ async function showDetail(id) {
     (job.output || "");
   document.getElementById("detail-error").textContent = job.error || "";
 
+  const isAgent = (job.kind || "prompt") === "agent";
+  document.getElementById("detail-output-label").textContent =
+    isAgent ? "Summary" : "Answer";
+
+  const diffWrap = document.getElementById("detail-diff-wrap");
+  const diffEl = document.getElementById("detail-diff");
+  if (isAgent && job.diff) {
+    diffWrap.hidden = false;
+    diffEl.textContent = job.diff;
+  } else if (isAgent && job.state === "done" && !job.diff) {
+    diffWrap.hidden = false;
+    diffEl.textContent = "(no changes)";
+  } else {
+    diffWrap.hidden = true;
+  }
+
   const meta = [];
   meta.push(`#${job.id}`, job.state, age(job.created_at) + " ago");
+  if (isAgent) {
+    meta.push("agent");
+    if (job.workdir) meta.push(job.workdir);
+    if (job.scratch) meta.push(`scratch: ${job.scratch}`);
+  }
   if (job.tok_per_sec) meta.push(`${job.tok_per_sec} tok/s`);
   if (job.gen_tokens) meta.push(`${job.gen_tokens} tokens`);
   if (job.prompt_tokens) meta.push(`${job.prompt_tokens} prompt tokens`);
@@ -150,18 +181,33 @@ document.getElementById("detail-close").onclick = () => {
   detailId = null;
 };
 
+document.getElementById("kind").addEventListener("change", (e) => {
+  const workdir = document.getElementById("workdir");
+  workdir.hidden = e.target.value !== "agent";
+  if (!workdir.hidden) workdir.focus();
+});
+
 document.getElementById("new-job").addEventListener("submit", async (e) => {
   e.preventDefault();
   const prompt = document.getElementById("prompt").value.trim();
   const title = document.getElementById("title").value.trim();
+  const kind = document.getElementById("kind").value;
+  const workdir = document.getElementById("workdir").value.trim();
   if (!prompt) return;
+  if (kind === "agent" && !workdir) {
+    alert("Agent jobs need a working directory.");
+    return;
+  }
   try {
+    const body = { prompt, title, kind };
+    if (kind === "agent") body.workdir = workdir;
     await api("/jobs", {
       method: "POST",
-      body: JSON.stringify({ prompt, title }),
+      body: JSON.stringify(body),
     });
     document.getElementById("prompt").value = "";
     document.getElementById("title").value = "";
+    document.getElementById("workdir").value = "";
     await refresh();
   } catch (err) {
     alert("Couldn't queue it: " + err.message);

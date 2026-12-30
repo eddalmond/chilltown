@@ -38,6 +38,15 @@
     <input id="title" placeholder="Title (optional)">
     <button type="submit">Queue it</button>
   </div>
+  <div class="row">
+    <label class="kind">
+      <select id="kind">
+        <option value="prompt">Question</option>
+        <option value="agent">Agent — edit files</option>
+      </select>
+    </label>
+    <input id="workdir" placeholder="Working directory (agent only)" hidden>
+  </div>
 </form>
 
 <dialog id="detail">
@@ -46,8 +55,12 @@
   <div class="meta" id="detail-meta"></div>
   <h4>Prompt</h4>
   <pre id="detail-prompt"></pre>
-  <h4>Answer</h4>
+  <h4 id="detail-output-label">Answer</h4>
   <pre id="detail-output"></pre>
+  <div id="detail-diff-wrap" hidden>
+    <h4>Diff <span class="hint">review before applying</span></h4>
+    <pre id="detail-diff" class="diff"></pre>
+  </div>
   <div id="detail-error" class="error"></div>
   <div class="actions" id="detail-actions"></div>
 </dialog>

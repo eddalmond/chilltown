@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import ipaddress
+import os
 import re
 import threading
 import time
@@ -85,6 +86,12 @@ class App:
             "tok_per_sec": j["tok_per_sec"],
             "backend": j["backend"],
             "model": j["model"],
+            # Agent jobs: kind tells the board which card shape to render.
+            "kind": j.get("kind") or "prompt",
+            "workdir": j.get("workdir") or "",
+            "max_steps": j.get("max_steps") or 0,
+            "diff": j.get("diff") or "",
+            "scratch": j.get("scratch") or "",
         }
 
 
@@ -206,12 +213,31 @@ class Handler(BaseHTTPRequestHandler):
 
             max_tokens = int(body.get("max_tokens") or self.app.cfg.get("max_tokens", 8192))
             temperature = float(body.get("temperature", self.app.cfg.get("temperature", 0.7)))
+
+            kind = str(body.get("kind") or "prompt").strip().lower()
+            if kind not in ("prompt", "agent"):
+                return self._send(400, {"error": "kind must be 'prompt' or 'agent'"})
+
+            workdir = str(body.get("workdir") or "").strip()
+            if kind == "agent":
+                # An agent job with no directory has nowhere to work. Refuse at
+                # the door rather than failing a minute later in the worker.
+                if not workdir:
+                    return self._send(400, {"error": "agent jobs require a workdir"})
+                root = os.path.realpath(os.path.expanduser(workdir))
+                if not os.path.isdir(root):
+                    return self._send(400, {"error": f"workdir does not exist: {workdir}"})
+                workdir = root
+
             job = self.app.store.create_job(
                 prompt=str(body["prompt"]),
                 title=str(body.get("title") or ""),
                 system=str(body.get("system") or ""),
                 max_tokens=max_tokens,
                 temperature=temperature,
+                kind=kind,
+                workdir=workdir,
+                max_steps=int(body.get("max_steps") or 12),
             )
             return self._send(201, self.app.job_public(job))
 

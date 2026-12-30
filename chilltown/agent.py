@@ -266,10 +266,22 @@ class Workspace:
 
     @staticmethod
     def _files(root: Path) -> set[str]:
+        """Files the agent might reasonably have edited.
+
+        Shell calls leave droppings (pytest's .pytest_cache, __pycache__, venvs);
+        showing those in the diff buries the change the human is reviewing.
+        """
+        ignore_dirs = {
+            ".git", "__pycache__", "node_modules", ".venv", "venv",
+            ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+        }
+        ignore_files = {".DS_Store"}
         found: set[str] = set()
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", "node_modules", ".venv")]
+            dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
             for fn in filenames:
+                if fn in ignore_files:
+                    continue
                 found.add(str(Path(dirpath, fn).relative_to(root)))
         return found
 
@@ -280,7 +292,10 @@ def make_scratch(source: Path) -> Path:
     shutil.copytree(
         source,
         tmp / "work",
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules", ".venv"),
+        ignore=shutil.ignore_patterns(
+            ".git", "__pycache__", "node_modules", ".venv", "venv",
+            ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ),
     )
     return tmp / "work"
 

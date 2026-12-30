@@ -193,8 +193,22 @@ thing: the model gets tools and iterates until the task is done.
 chilltown agent "the tests are failing — find out why and fix it" --dir ~/code/project
 ```
 
+It is also a first-class job kind on the board. Pick **Agent — edit files** in
+the form, give it a working directory, and it runs through the same queue, the
+same worker and the same fail-fast guards as a question:
+
+```bash
+curl -X POST http://localhost:8095/api/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"fix the failing test","kind":"agent","workdir":"/path/to/repo"}'
+```
+
+While it works, the card shows the tool trace live (`list_dir` → `read_file` →
+`run_shell` …), so you can see what it is doing rather than watching a spinner.
+When it finishes the detail dialog carries a **Diff** block next to the summary.
+
 The loop exposes four tools — `list_dir`, `read_file`, `write_file`, `run_shell`
-— and is bounded by `--max-steps` (default 12) and `--max-tokens` per turn.
+— and is bounded by `max_steps` (default 12) and `max_tokens` per turn.
 
 **It never edits your directory.** The working directory is copied to a scratch
 tree, all tool calls are confined to that copy (paths are resolved and checked, so

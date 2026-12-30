@@ -37,12 +37,27 @@ CREATE TABLE IF NOT EXISTS jobs (
     gen_tokens    INTEGER,
     tok_per_sec   REAL,
     backend       TEXT    NOT NULL DEFAULT '',
-    model         TEXT    NOT NULL DEFAULT ''
+    model         TEXT    NOT NULL DEFAULT '',
+    kind          TEXT    NOT NULL DEFAULT 'prompt',
+    workdir       TEXT    NOT NULL DEFAULT '',
+    max_steps     INTEGER NOT NULL DEFAULT 12,
+    diff          TEXT    NOT NULL DEFAULT '',
+    scratch       TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs (state, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs (finished_at);
 """
+
+# Columns added after v1. SQLite's ALTER TABLE only appends, so a job table
+# created by an older release gets these bolted on at open time.
+MIGRATIONS = (
+    ("kind", "TEXT NOT NULL DEFAULT 'prompt'"),
+    ("workdir", "TEXT NOT NULL DEFAULT ''"),
+    ("max_steps", "INTEGER NOT NULL DEFAULT 12"),
+    ("diff", "TEXT NOT NULL DEFAULT ''"),
+    ("scratch", "TEXT NOT NULL DEFAULT ''"),
+)
 
 VALID_STATES = ("inbox", "processing", "done", "failed")
 
@@ -58,7 +73,20 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after v1 to an existing jobs table.
+
+        A new database already has them from SCHEMA; an upgraded one does not.
+        ALTER TABLE ADD COLUMN is cheap and idempotent here because we check
+        the live column list first.
+        """
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)")}
+        for name, decl in MIGRATIONS:
+            if name not in have:
+                self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {decl}")
 
     def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -86,6 +114,9 @@ class Store:
         system: str = "",
         max_tokens: int = 8192,
         temperature: float = 0.7,
+        kind: str = "prompt",
+        workdir: str = "",
+        max_steps: int = 12,
     ) -> dict[str, Any]:
         now = int(time.time())
         if not title:
@@ -94,9 +125,10 @@ class Store:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO jobs (title, prompt, system, max_tokens, temperature,
-                                     state, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'inbox', ?)""",
-                (title, prompt, system, max_tokens, temperature, now),
+                                     state, created_at, kind, workdir, max_steps)
+                   VALUES (?, ?, ?, ?, ?, 'inbox', ?, ?, ?, ?)""",
+                (title, prompt, system, max_tokens, temperature, now,
+                 kind, workdir, max_steps),
             )
             self._conn.commit()
         return self.get_job(cur.lastrowid)  # type: ignore[arg-type]
@@ -154,6 +186,44 @@ class Store:
                     tok_per_sec,
                     backend,
                     model,
+                    job_id,
+                ),
+            )
+            self._conn.commit()
+
+    def finish_agent(
+        self,
+        job_id: int,
+        output: str,
+        diff: str,
+        scratch: str,
+        steps: int | None = None,
+        prompt_tokens: int | None = None,
+        gen_tokens: int | None = None,
+        tok_per_sec: float | None = None,
+        backend: str = "",
+        model: str = "",
+    ) -> None:
+        """Finish an agent job: same as finish_job, plus diff and scratch path."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE jobs
+                      SET state='done', output=?, partial='', error='',
+                          finished_at=?, prompt_tokens=?, gen_tokens=?,
+                          tok_per_sec=?, backend=?, model=?,
+                          diff=?, scratch=?, max_steps=COALESCE(?, max_steps)
+                    WHERE id=?""",
+                (
+                    output,
+                    int(time.time()),
+                    prompt_tokens,
+                    gen_tokens,
+                    tok_per_sec,
+                    backend,
+                    model,
+                    diff,
+                    scratch,
+                    steps,
                     job_id,
                 ),
             )

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 from .backends import Backend, BackendError
 from .store import Store
@@ -86,7 +87,96 @@ class Worker:
 
     # -- job execution ---------------------------------------------------
 
+    def _run_agent_job(self, job: dict) -> None:
+        """Run an agent job: tool-calling loop against a scratch copy of workdir.
+
+        The same fail-fast philosophy applies, but the thresholds differ from a
+        single streaming completion: an agent job makes several turns, each of
+        which pays a prompt-processing cost, so a slow turn is not by itself a
+        stall. We still, however, bound the whole job and surface failures with
+        the same plain-English messages.
+
+        Partial output is the tool trace, so the board shows what the model is
+        doing while it works.
+        """
+        from . import agent as agent_mod
+
+        job_id = job["id"]
+        started = time.time()
+        workdir = (job.get("workdir") or "").strip()
+        trace: list[str] = []
+
+        if not workdir:
+            self.store.fail_job(job_id, "agent job has no workdir set")
+            return
+        if not Path(workdir).is_dir():
+            self.store.fail_job(job_id, f"workdir does not exist: {workdir}")
+            return
+
+        def on_step(step: int, name: str, tool_args: dict, result: str) -> None:
+            shown = tool_args.get("path") or tool_args.get("command") or ""
+            head = "; ".join(
+                f"{k}={v!r}" for k, v in (tool_args or {}).items() if k in ("path", "command")
+            )
+            trace.append(f"[{step}] {name}({head or shown})")
+
+            # A tool error is useful to the model but must be visible to a human
+            # too: it's the difference between "looking for a file" and "stuck".
+            if isinstance(result, str) and result.startswith("error:"):
+                trace.append(f"      {result[:160]}")
+            elif isinstance(result, str):
+                first = result.splitlines()[0][:120] if result else ""
+                if first:
+                    trace.append(f"      {first}")
+            self.store.set_partial(job_id, "\n".join(trace[-40:]), step)
+
+        try:
+            res = agent_mod.run_agent(
+                self.backend.chat,
+                job["prompt"],
+                working_dir=workdir,
+                system=job.get("system") or "",
+                max_steps=int(job.get("max_steps") or 12),
+                max_tokens=int(job.get("max_tokens") or 2048),
+                temperature=float(job.get("temperature") or 0.2),
+                on_step=on_step,
+            )
+        except agent_mod.AgentError as e:
+            self.store.fail_job(job_id, f"agent failed: {e}")
+            return
+        except BackendError as e:
+            self.store.fail_job(job_id, str(e))
+            return
+        except TimeoutError:
+            self.store.fail_job(
+                job_id,
+                f"agent turn timed out (no data for {self.backend.read_timeout:.0f}s)",
+            )
+            return
+        except Exception as e:  # pragma: no cover - defensive
+            self.store.fail_job(job_id, f"unexpected error: {type(e).__name__}: {e}")
+            return
+
+        if self._stop.is_set():
+            # Leave it done: the scratch tree and diff are still valid work.
+            pass
+
+        self.store.finish_agent(
+            job_id,
+            output=res["output"] or "(no summary)",
+            diff=res["diff"],
+            scratch=res["scratch"],
+            steps=res["steps"],
+            prompt_tokens=res.get("prompt_tokens") or None,
+            tok_per_sec=None,
+            backend=self.backend.name,
+            model=self.backend.model,
+        )
+
     def _run_job(self, job: dict) -> None:
+        if (job.get("kind") or "prompt") == "agent":
+            self._run_agent_job(job)
+            return
         job_id = job["id"]
         started = time.time()
         first_token_at: float | None = None

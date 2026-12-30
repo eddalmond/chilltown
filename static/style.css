@@ -190,6 +190,51 @@ button:hover { filter: brightness(1.1); }
 button.ghost { background: var(--card); color: var(--text); border: 1px solid var(--border); }
 button.danger { background: var(--err); }
 
+/* Agent mode ------------------------------------------------------------- */
+
+form#new-job select {
+  flex: 1;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+form#new-job .kind { flex: 1; display: flex; }
+
+.card.agent { border-left-style: dashed; }
+.card.agent[data-state="done"] { border-left-style: solid; }
+
+.badge {
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  border-radius: 4px;
+  padding: 1px 5px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+pre.diff {
+  background: #10131a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-height: 40vh;
+  white-space: pre;
+}
+
+.hint { color: var(--muted); font-size: 11px; font-weight: 400; text-transform: none; }
+
 dialog#detail {
   background: var(--panel);
   color: var(--text);
