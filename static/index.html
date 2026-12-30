@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChillTown</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>ChillTown</h1>
+  <span class="sub">slow questions, answered in the background</span>
+  <div class="stats" id="stats"></div>
+</header>
+
+<main id="board">
+  <section class="col" data-state="inbox">
+    <h2>Inbox <span class="count" id="count-inbox">0</span></h2>
+    <div class="cards" id="col-inbox"></div>
+  </section>
+  <section class="col" data-state="processing">
+    <h2>Processing <span class="count" id="count-processing">0</span></h2>
+    <div class="cards" id="col-processing"></div>
+  </section>
+  <section class="col" data-state="done">
+    <h2>Done <span class="count" id="count-done">0</span></h2>
+    <div class="cards" id="col-done"></div>
+  </section>
+  <section class="col" data-state="failed">
+    <h2>Failed <span class="count" id="count-failed">0</span></h2>
+    <div class="cards" id="col-failed"></div>
+  </section>
+</main>
+
+<form id="new-job">
+  <textarea id="prompt" placeholder="Ask something. It'll take a while. That's the point." required></textarea>
+  <div class="row">
+    <input id="title" placeholder="Title (optional)">
+    <button type="submit">Queue it</button>
+  </div>
+</form>
+
+<dialog id="detail">
+  <button class="close" id="detail-close">×</button>
+  <h3 id="detail-title"></h3>
+  <div class="meta" id="detail-meta"></div>
+  <h4>Prompt</h4>
+  <pre id="detail-prompt"></pre>
+  <h4>Answer</h4>
+  <pre id="detail-output"></pre>
+  <div id="detail-error" class="error"></div>
+  <div class="actions" id="detail-actions"></div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
