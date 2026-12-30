@@ -233,27 +233,32 @@ Two honest caveats:
 
 ### Context size and why it is the wall
 
-On this box the limit is not free RAM — it's the shared GPU aperture (GTT).
-Measured at 41 layers, 23 KV heads, 256 head dim:
+On this box the limit is the shared GPU aperture (GTT), not free RAM. Measured at
+41 layers, 23 KV heads, 256 head dim:
 
 **~943 KB of KV cache per token** (f16, K + V).
 
-Weights take 15.4 GB of the 24 GB GTT at `--n-cpu-moe 2`, leaving 8.6 GB:
+Weights in GTT measure **8.00 GB at `--n-cpu-moe 2`** and **3.78 GB at
+`--n-cpu-moe 4`** — moving two MoE layers to CPU buys 4.22 GB of aperture:
 
-| context | KV | fits GTT? |
-|---------|----|-----------|
-| 8192    | 7.37 GB | yes (+1.2 GB) |
-| 12288   | 11.05 GB | no |
-| 16384   | 14.73 GB | no (-6.1 GB) |
+| context | KV | ncmoe=2 (8.00 GB weights) | ncmoe=4 (3.78 GB weights) |
+|---------|----|---------------------------|---------------------------|
+| 8192    | 7.37 GB | fits (margin +8.6 GB) | fits |
+| 12288   | 11.05 GB | fits (margin +4.9 GB) | **fits (margin +9.2 GB)** |
+| 16384   | 14.73 GB | fits (margin +1.3 GB) | fits (margin +5.5 GB) |
 
-So **8192 is the ceiling at the current tuning**, and 16384 is not a bit more
-context — it is the thrash cliff. Moving MoE layers to CPU (a few GB of GTT freed)
-buys context at little speed cost — `--n-cpu-moe 4` measured 8.82 tok/s vs 8.99
-at 2 — but it is not free: more layers on CPU taps into the RAM budget instead.
+So the ceiling is higher than the thrash we hit. The crash we saw at `-c 16384`
+was with the 4-default-slots bug still in place — that was 4 × 16384, not 16384.
+With `--parallel 1`, **12288 at ncmoe=4 is measured working**:
 
-Free RAM and free GTT are separate budgets. You can have 26 GB RAM free and still
-be unable to raise `-c`, because the weights and KV both live in the same 24 GB
-aperture.
+- **9.20 tok/s** generation (vs 8.99 at the old 8192 / ncmoe=2)
+- a **6035-token prompt** processed in 54 s at 112 tok/s — no wedge
+- GTT 14.83 of 24 GB, **12.3 GB RAM still available**
+- agent mode, 8 steps, same correct fix
+
+Free RAM is not the constraint. KV cache lives in the aperture alongside the
+weights, so having 12 GB RAM free buys no context unless a MoE layer is moved off
+the GPU to make room for it.
 
 ## Roadmap
 
