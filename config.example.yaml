@@ -16,7 +16,11 @@ db: ~/.local/share/chilltown/chilltown.db
 # agent_token: ""
 
 # Fail-fast guards — see README.
-first_token_timeout_s: 120
+# first_token_timeout_s: a long prompt can take minutes before llama.cpp emits its
+# first token, and nothing is sent at all during prompt processing — so this guard
+# only evaluates when an event finally arrives. Set it generously (600 on our box);
+# the stall/slow guards are the ones that catch a genuinely dead server.
+first_token_timeout_s: 600
 slow_min_tok_per_sec: 0.6
 stall_timeout_s: 90
 reaper_timeout_s: 3600

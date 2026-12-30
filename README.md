@@ -57,8 +57,15 @@ You need a model server already running. ChillTown talks to:
 
 ```bash
 # llama.cpp, with the settings that worked for us on the iGPU box
-llama-server -m model.gguf -c 8192 --n-cpu-moe 2 --gpu-layers 999 --jinja
+llama-server -m model.gguf -c 8192 --parallel 1 --n-cpu-moe 2 --gpu-layers 999 --jinja
 ```
+
+> **`--parallel 1` is not optional.** llama.cpp defaults to 4 slots and `-c` applies
+> **per slot**, so `-c 8192` silently reserves 4 x 8192 of KV cache. On a shared-memory
+> iGPU that is enough to push the model off the cliff: our box dropped to 0.45 tok/s
+> and eventually wedged mid-prompt (stuck at 64 of 393 tokens with a core pinned),
+> with the next request — even three words — timing out. ChillTown runs one job at a
+> time, so one slot is all it can ever use. If you set `-c`, set `--parallel 1` too.
 
 ## The probe
 
@@ -158,7 +165,7 @@ port: 8095
 db: ~/.local/share/chilltown/chilltown.db
 agent_token: ""
 
-first_token_timeout_s: 120
+first_token_timeout_s: 600
 slow_min_tok_per_sec: 0.6
 stall_timeout_s: 90
 reaper_timeout_s: 3600
