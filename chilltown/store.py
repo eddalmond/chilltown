@@ -57,6 +57,7 @@ MIGRATIONS = (
     ("max_steps", "INTEGER NOT NULL DEFAULT 12"),
     ("diff", "TEXT NOT NULL DEFAULT ''"),
     ("scratch", "TEXT NOT NULL DEFAULT ''"),
+    ("depth", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 VALID_STATES = ("inbox", "processing", "done", "failed")
@@ -117,6 +118,7 @@ class Store:
         kind: str = "prompt",
         workdir: str = "",
         max_steps: int = 12,
+        depth: int = 0,
     ) -> dict[str, Any]:
         now = int(time.time())
         if not title:
@@ -125,10 +127,10 @@ class Store:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO jobs (title, prompt, system, max_tokens, temperature,
-                                     state, created_at, kind, workdir, max_steps)
-                   VALUES (?, ?, ?, ?, ?, 'inbox', ?, ?, ?, ?)""",
+                                     state, created_at, kind, workdir, max_steps, depth)
+                   VALUES (?, ?, ?, ?, ?, 'inbox', ?, ?, ?, ?, ?)""",
                 (title, prompt, system, max_tokens, temperature, now,
-                 kind, workdir, max_steps),
+                 kind, workdir, max_steps, depth),
             )
             self._conn.commit()
         return self.get_job(cur.lastrowid)  # type: ignore[arg-type]

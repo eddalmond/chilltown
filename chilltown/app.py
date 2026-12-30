@@ -22,6 +22,15 @@ def run(cfg: dict) -> None:
         timeout=float(cfg.get("timeout_s", 600)),
     )
 
+    # The agent's create_ticket tool posts back to this same API. Empty means
+    # off — set ticket_creation: true in config to enable it.
+    ticket_api = ""
+    if cfg.get("ticket_creation", True):
+        host = cfg.get("bind", "0.0.0.0")
+        if host in ("0.0.0.0", "::"):
+            host = "127.0.0.1"
+        ticket_api = f"http://{host}:{cfg.get('port', 8095)}"
+
     worker = Worker(
         store,
         backend,
@@ -29,6 +38,10 @@ def run(cfg: dict) -> None:
         slow_min_tok_per_sec=float(cfg.get("slow_min_tok_per_sec", 0.6)),
         stall_timeout_s=float(cfg.get("stall_timeout_s", 90)),
         reaper_timeout_s=int(cfg.get("reaper_timeout_s", 3600)),
+        ticket_api=ticket_api,
+        ticket_max_depth=int(cfg.get("ticket_max_depth", 1)),
+        ticket_budget=int(cfg.get("ticket_budget", 3)),
+        context_tokens=int(cfg.get("context_tokens", 12288)),
     )
 
     t = threading.Thread(target=worker.run_forever, name="worker", daemon=True)

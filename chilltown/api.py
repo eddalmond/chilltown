@@ -92,6 +92,7 @@ class App:
             "max_steps": j.get("max_steps") or 0,
             "diff": j.get("diff") or "",
             "scratch": j.get("scratch") or "",
+            "depth": j.get("depth") or 0,
         }
 
 
@@ -238,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
                 kind=kind,
                 workdir=workdir,
                 max_steps=int(body.get("max_steps") or 12),
+                depth=int(body.get("depth") or 0),
             )
             return self._send(201, self.app.job_public(job))
 

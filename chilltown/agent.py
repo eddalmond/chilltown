@@ -27,10 +27,13 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,35 @@ from typing import Any
 # as relative-to-the-working-directory is what stops it inventing absolute paths.
 
 TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "create_ticket",
+            "description": "Queue a new job for the user to look at later: a question to answer, or further work to do. Use this when you find something outside the task that needs attention, rather than doing it yourself.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "What the ticket should ask for, written as an instruction.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short label for the board card. Optional.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "'prompt' (a question, default) or 'agent' (work to do on a directory).",
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "For kind='agent' only: directory the work applies to. Defaults to this job's directory.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -60,8 +92,29 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_files",
+            "description": "Search file contents with a regex and return matching lines with numbers. Cheaper than reading whole files — use this first when looking for a specific thing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Regular expression to search for.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional file or directory to search in, relative to the working directory. Defaults to the whole directory.",
+                    },
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_file",
-            "description": "Read a text file, relative to the working directory. Returns numbered lines.",
+            "description": "Read a text file, relative to the working directory. Returns numbered lines. Read in slices (start/limit) for large files — a whole 12KB file eats a big chunk of the context window.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -71,7 +124,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     },
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum lines to return. Default 400.",
+                        "description": "Maximum lines to return. Default 200.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "First line to return (1-based). Default 1.",
                     },
                 },
                 "required": ["path"],
@@ -139,10 +196,18 @@ class AgentError(RuntimeError):
 class Workspace:
     """A scratch copy of a directory, with path-confined file tools."""
 
-    def __init__(self, source: Path, scratch: Path):
+    def __init__(self, source: Path, scratch: Path, *, ticket_api: str = "",
+                 depth: int = 0, max_depth: int = 1, ticket_budget: int = 3):
         self.source = source.resolve()
         self.root = scratch.resolve()
         self.tool_calls: list[dict[str, Any]] = []
+        # Ticket creation: empty api_url means the tool is unavailable. Depth
+        # limits how many agent-jobs-deep a job may spawn more agent jobs.
+        self.ticket_api = ticket_api
+        self.depth = depth
+        self.max_depth = max_depth
+        self.ticket_budget = ticket_budget
+        self.tickets_created = 0
 
     # -- path handling ---------------------------------------------------
 
@@ -182,7 +247,7 @@ class Workspace:
             return "(empty)"
         return "\n".join(entries)
 
-    def read_file(self, path: str, max_lines: int = 400) -> str:
+    def read_file(self, path: str, max_lines: int = 200, start_line: int = 1) -> str:
         p = self.resolve(path)
         if not p.exists():
             raise AgentError(f"no such file: {path}")
@@ -193,11 +258,47 @@ class Workspace:
         except OSError as e:
             raise AgentError(f"cannot read {path}: {e}")
         lines = text.splitlines()
-        shown = lines[:max_lines]
-        out = "\n".join(f"{i + 1}|{l}" for i, l in enumerate(shown))
-        if len(lines) > max_lines:
-            out += f"\n... ({len(lines) - max_lines} more lines)"
+        start = max(1, int(start_line))
+        shown = lines[start - 1:start - 1 + max_lines]
+        out = "\n".join(f"{i + start}|{l}" for i, l in enumerate(shown))
+        if len(lines) > start - 1 + max_lines:
+            out += f"\n... ({len(lines) - (start - 1 + max_lines)} more lines; " \
+                   f"pass start_line={start + max_lines} to continue)"
         return out or "(empty file)"
+
+    def search_files(self, pattern: str, path: str = ".") -> str:
+        """Regex search over file contents, returning numbered matching lines."""
+        if not pattern:
+            raise AgentError("pattern must not be empty")
+        try:
+            rx = re.compile(pattern)
+        except re.error as e:
+            raise AgentError(f"bad regex: {e}")
+
+        target = self.resolve(path or ".")
+        candidates = [target] if target.is_file() else []
+        if target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = [d for d in dirnames if d not in (
+                    ".git", "__pycache__", "node_modules", ".venv", "venv",
+                    ".pytest_cache", ".mypy_cache", ".ruff_cache")]
+                for fn in filenames:
+                    candidates.append(Path(dirpath) / fn)
+
+        hits: list[str] = []
+        for f in sorted(candidates):
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except (OSError, UnicodeError):
+                continue
+            rel = f.relative_to(self.root) if self.root in f.resolve().parents else f.name
+            for i, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{i}: {line.strip()[:200]}")
+                    if len(hits) >= 80:
+                        hits.append("... (more matches; narrow the pattern)")
+                        return "\n".join(hits)
+        return "\n".join(hits) or "(no matches)"
 
     def write_file(self, path: str, content: str) -> str:
         p = self.resolve(path)
@@ -229,11 +330,84 @@ class Workspace:
             out = out[:4000] + "\n... (truncated)"
         return f"exit {r.returncode}\n{out}" if out else f"exit {r.returncode}"
 
+    def create_ticket(self, prompt: str, title: str = "", kind: str = "prompt",
+                      workdir: str = "") -> str:
+        """Queue a ticket on the ChillTown API.
+
+        The agent runs inside a worker, and the API it talks to is the same one
+        that feeds that worker — so this is a self-feeding loop by design. The
+        guard is a retry budget: `ticket_budget` tickets per job at most, and
+        agent-kind tickets can only be created one level deep. Without that a
+        model that decides "queue more work" is an infinite job generator.
+        """
+        if not self.ticket_api:
+            raise AgentError(
+                "ticket creation is not enabled for this job (no api_url configured)"
+            )
+        prompt = (prompt or "").strip()
+        if not prompt:
+            raise AgentError("ticket prompt must not be empty")
+        kind = (kind or "prompt").strip().lower()
+        if kind not in ("prompt", "agent"):
+            raise AgentError("ticket kind must be 'prompt' or 'agent'")
+        if kind == "prompt":
+            # A question that triggers no work is harmless; don't spend budget.
+            pass
+        else:
+            if self.depth >= self.max_depth:
+                raise AgentError(
+                    "ticket depth limit reached: an agent job can't spawn more agent jobs"
+                )
+        if self.tickets_created >= self.ticket_budget:
+            raise AgentError(
+                f"ticket budget exhausted ({self.ticket_budget} per job)"
+            )
+
+        payload: dict[str, Any] = {"prompt": prompt, "title": title or "", "kind": kind}
+        if kind == "agent":
+            payload["workdir"] = workdir or str(self.source)
+            payload["depth"] = self.depth + 1
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self.ticket_api.rstrip("/") + "/api/jobs",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            raise AgentError(f"ticket rejected (HTTP {e.code}): {detail}")
+        except Exception as e:
+            raise AgentError(f"could not reach the ticket API: {e}")
+
+        self.tickets_created += 1
+        return f"queued ticket #{obj.get('id')}: {obj.get('title', '')}"
+
     def dispatch(self, name: str, args: dict[str, Any]) -> str:
+        if name == "create_ticket":
+            return self.create_ticket(
+                args.get("prompt", ""),
+                args.get("title", ""),
+                args.get("kind", "prompt"),
+                args.get("workdir", ""),
+            )
         if name == "list_dir":
             return self.list_dir(args.get("path", "."))
+        if name == "search_files":
+            return self.search_files(args.get("pattern", ""), args.get("path", "."))
         if name == "read_file":
-            return self.read_file(args.get("path", ""), int(args.get("max_lines") or 400))
+            return self.read_file(
+                args.get("path", ""),
+                int(args.get("max_lines") or 200),
+                int(args.get("start_line") or 1),
+            )
         if name == "write_file":
             return self.write_file(args.get("path", ""), args.get("content", ""))
         if name == "run_shell":
@@ -288,16 +462,30 @@ class Workspace:
 
 def make_scratch(source: Path) -> Path:
     """Copy `source` to a temp dir. Returns the scratch root."""
+    source = source.resolve()
     tmp = Path(tempfile.mkdtemp(prefix="chilltown-agent-"))
+    scratch = tmp / "work"
+
+    # If the source contains the scratch tree (workdir is /tmp, or any ancestor
+    # of it) copytree would copy itself and recurse until the filesystem gives
+    # up. Refuse rather than hang.
+    if source == scratch or source in scratch.parents:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise AgentError(
+            f"working directory {source} contains the scratch area; "
+            f"use a subdirectory rather than /tmp or /"
+        )
+
     shutil.copytree(
         source,
-        tmp / "work",
+        scratch,
         ignore=shutil.ignore_patterns(
             ".git", "__pycache__", "node_modules", ".venv", "venv",
             ".pytest_cache", ".mypy_cache", ".ruff_cache",
+            "chilltown-agent-*",
         ),
     )
-    return tmp / "work"
+    return scratch
 
 
 def run_agent(
@@ -311,6 +499,11 @@ def run_agent(
     max_tokens: int = 2048,
     temperature: float = 0.2,
     on_step=None,
+    ticket_api: str = "",
+    depth: int = 0,
+    max_depth: int = 1,
+    ticket_budget: int = 3,
+    context_tokens: int = 0,
 ) -> dict[str, Any]:
     """Run a tool-calling loop against a scratch copy of `working_dir`.
 
@@ -325,7 +518,15 @@ def run_agent(
     if not source.is_dir():
         raise AgentError(f"working_dir is not a directory: {working_dir}")
 
-    workspace = Workspace(source, make_scratch(source))
+    workspace = Workspace(
+        source, make_scratch(source),
+        ticket_api=ticket_api, depth=depth, max_depth=max_depth,
+        ticket_budget=ticket_budget,
+    )
+    # Only offer create_ticket when there is an API to create it on; a tool the
+    # model can see but can't use is worse than one it never sees.
+    tools = TOOL_SPECS if ticket_api else [t for t in TOOL_SPECS
+                                           if t["function"]["name"] != "create_ticket"]
     messages: list[dict[str, Any]] = []
     if system or DEFAULT_SYSTEM:
         messages.append({"role": "system", "content": system or DEFAULT_SYSTEM})
@@ -334,14 +535,30 @@ def run_agent(
     steps = 0
     tool_calls_made: list[dict[str, Any]] = []
     prompt_tokens_total = 0
+    last_prompt_tokens = 0
     final_text = ""
 
     while steps < max_steps:
         steps += 1
+
+        # Context guard. The measured wall on a 30 GB box is the server's
+        # context size (12288 tokens now). A tool-heavy loop blows through it
+        # by reading whole files, and llama.cpp then rejects the request with a
+        # 400 that kills the job. Warn the model once we're close so it can
+        # wrap up in its own words instead of dying mid-thought.
+        if context_tokens and last_prompt_tokens > context_tokens * 0.75:
+            warn = (
+                f"Context is {last_prompt_tokens} of {context_tokens} tokens and "
+                f"nearly full. Stop calling tools and reply now with what you "
+                f"have done and what is left."
+            )
+            if not messages or messages[-1].get("content") != warn:
+                messages.append({"role": "user", "content": warn})
+
         try:
             msg = chat(
                 messages,
-                tools=TOOL_SPECS,
+                tools=tools,
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
@@ -350,6 +567,8 @@ def run_agent(
             msg = chat(messages, max_tokens=max_tokens, temperature=temperature)
 
         prompt_tokens_total += (msg.get("_prompt_tokens") or 0)
+        if msg.get("_prompt_tokens"):
+            last_prompt_tokens = msg["_prompt_tokens"]
         calls = msg.get("tool_calls") or []
         content = (msg.get("content") or "").strip()
 
@@ -395,10 +614,18 @@ def run_agent(
                 }
             )
 
-        # Context guard: the loop accumulates file contents and tool output, and
-        # the box this was measured on wedged at 4-6k prompt tokens.
-        if prompt_tokens_total > max_prompt_tokens * max_steps // 4:
-            # Rough proxy for the live context; the caller can tighten this.
+        # Context guard: stop before the next turn would overflow the server.
+        # The live prompt grows every step as tool results accumulate, so the
+        # thing that matters is the *current* prompt size, not the running
+        # total (a long loop legitimately accumulates a large total).
+        #
+        # Ceiling is the server's context window when known, else the legacy
+        # per-step budget. When context_tokens is set we stop at ~90%: the
+        # warning above fires at 75% and this is the hard backstop after it.
+        if context_tokens:
+            if last_prompt_tokens > context_tokens * 0.9:
+                break
+        elif prompt_tokens_total > max_prompt_tokens * max_steps // 4:
             break
 
     return {

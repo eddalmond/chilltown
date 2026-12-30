@@ -44,6 +44,10 @@ class Worker:
         stall_timeout_s: float = DEFAULTS["stall_timeout_s"],
         reaper_timeout_s: int = DEFAULTS["reaper_timeout_s"],
         poll_interval_s: float = DEFAULTS["poll_interval_s"],
+        ticket_api: str = "",
+        ticket_max_depth: int = 1,
+        ticket_budget: int = 3,
+        context_tokens: int = 0,
     ):
         self.store = store
         self.backend = backend
@@ -53,6 +57,12 @@ class Worker:
         self.stall_timeout_s = stall_timeout_s
         self.reaper_timeout_s = reaper_timeout_s
         self.poll_interval_s = poll_interval_s
+        # Empty ticket_api disables the create_ticket tool entirely.
+        self.ticket_api = ticket_api
+        self.ticket_max_depth = ticket_max_depth
+        self.ticket_budget = ticket_budget
+        # Server context window; the agent warns the model before hitting it.
+        self.context_tokens = context_tokens
 
         self._stop = threading.Event()
         self.current_job_id: int | None = None
@@ -140,6 +150,11 @@ class Worker:
                 max_tokens=int(job.get("max_tokens") or 2048),
                 temperature=float(job.get("temperature") or 0.2),
                 on_step=on_step,
+                ticket_api=self.ticket_api,
+                depth=int(job.get("depth") or 0),
+                max_depth=self.ticket_max_depth,
+                ticket_budget=self.ticket_budget,
+                context_tokens=self.context_tokens,
             )
         except agent_mod.AgentError as e:
             self.store.fail_job(job_id, f"agent failed: {e}")

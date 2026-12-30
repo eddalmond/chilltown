@@ -205,6 +205,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             max_tokens=args.max_tokens,
             temperature=args.temperature,
             on_step=on_step,
+            ticket_api=args.ticket_api or "",
         )
     except agent_mod.AgentError as e:
         print(f"agent failed: {e}", file=sys.stderr)
@@ -254,6 +255,10 @@ def main(argv: list[str] | None = None) -> int:
     agent_p.add_argument("--max-steps", type=int, default=12)
     agent_p.add_argument("--max-tokens", type=int, default=2048)
     agent_p.add_argument("--temperature", type=float, default=0.2)
+    agent_p.add_argument(
+        "--ticket-api",
+        help="base URL of a running ChillTown API; enables the create_ticket tool",
+    )
     agent_p.set_defaults(func=cmd_agent)
 
     args = ap.parse_args(argv)
