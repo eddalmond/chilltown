@@ -118,7 +118,11 @@ def main() -> int:
         assert got["output"] == "done", got["output"]
         assert got["diff"] == "--- a\n+++ b\n", got["diff"]
         assert got["scratch"] == "/tmp/scratch", got["scratch"]
-        assert got["max_steps"] == 5, got["max_steps"]
+        # steps is the step *count*; max_steps (default 12) is the budget and
+        # must not be overwritten by it. This previously asserted max_steps==5,
+        # which was the bug: finish_agent wrote the count into the budget.
+        assert got["steps"] == 5, got.get("steps")
+        assert got["max_steps"] == 12, got["max_steps"]
 
     def prompt_job_is_unaffected():
         j = s.create_job("just a question")

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind          TEXT    NOT NULL DEFAULT 'prompt',
     workdir       TEXT    NOT NULL DEFAULT '',
     max_steps     INTEGER NOT NULL DEFAULT 12,
+    steps         INTEGER,
     diff          TEXT    NOT NULL DEFAULT '',
     scratch       TEXT    NOT NULL DEFAULT ''
 );
@@ -55,6 +56,7 @@ MIGRATIONS = (
     ("kind", "TEXT NOT NULL DEFAULT 'prompt'"),
     ("workdir", "TEXT NOT NULL DEFAULT ''"),
     ("max_steps", "INTEGER NOT NULL DEFAULT 12"),
+    ("steps", "INTEGER"),
     ("diff", "TEXT NOT NULL DEFAULT ''"),
     ("scratch", "TEXT NOT NULL DEFAULT ''"),
     ("depth", "INTEGER NOT NULL DEFAULT 0"),
@@ -213,7 +215,7 @@ class Store:
                       SET state='done', output=?, partial='', error='',
                           finished_at=?, prompt_tokens=?, gen_tokens=?,
                           tok_per_sec=?, backend=?, model=?,
-                          diff=?, scratch=?, max_steps=COALESCE(?, max_steps)
+                          diff=?, scratch=?, steps=COALESCE(?, steps)
                     WHERE id=?""",
                 (
                     output,
@@ -240,6 +242,34 @@ class Store:
                           partial=CASE WHEN ? THEN partial ELSE '' END
                     WHERE id=?""",
                 (error, int(time.time()), 1 if keep_partial else 0, job_id),
+            )
+            self._conn.commit()
+
+    def fail_agent(
+        self,
+        job_id: int,
+        error: str,
+        *,
+        scratch: str = "",
+        steps: int | None = None,
+        prompt_tokens: int | None = None,
+    ) -> None:
+        """Mark an agent job failed, keeping the scratch tree for inspection.
+
+        Used when the loop ran but changed nothing -- the scratch dir still
+        holds whatever the model read, and `steps` shows how far it got.
+        """
+        with self._lock:
+            self._conn.execute(
+                """UPDATE jobs
+                      SET state='failed', error=?, finished_at=?,
+                          scratch=COALESCE(?, scratch),
+                          steps=COALESCE(?, steps),
+                          prompt_tokens=COALESCE(?, prompt_tokens),
+                          partial=''
+                    WHERE id=?""",
+                (error, int(time.time()), scratch or None, steps,
+                 prompt_tokens, job_id),
             )
             self._conn.commit()
 

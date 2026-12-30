@@ -90,6 +90,7 @@ class App:
             "kind": j.get("kind") or "prompt",
             "workdir": j.get("workdir") or "",
             "max_steps": j.get("max_steps") or 0,
+            "steps": j.get("steps"),
             "diff": j.get("diff") or "",
             "scratch": j.get("scratch") or "",
             "depth": j.get("depth") or 0,

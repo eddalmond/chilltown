@@ -124,7 +124,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     },
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum lines to return. Default 200.",
+                        "description": "Maximum lines to return. Default 120. Pass a bigger number only if you really need more.",
                     },
                     "start_line": {
                         "type": "integer",
@@ -159,6 +159,31 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "edit_file",
+            "description": "Replace one exact piece of text in a file. PREFER THIS over write_file for small changes: you only supply the old and new text, not the whole file. The old text must appear exactly once in the file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to the working directory.",
+                    },
+                    "old": {
+                        "type": "string",
+                        "description": "The exact text to find. Must match once, including indentation.",
+                    },
+                    "new": {
+                        "type": "string",
+                        "description": "The text to replace it with.",
+                    },
+                },
+                "required": ["path", "old", "new"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_shell",
             "description": "Run a shell command in the working directory and return its output. Use this to run tests and verify your work.",
             "parameters": {
@@ -181,11 +206,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
 
 DEFAULT_SYSTEM = (
     "You are a careful software engineer working in a repository. "
-    "You have tools to list directories, read files, write files and run shell commands. "
+    "You have tools to list directories, read files, search contents, edit "
+    "files, write files and run shell commands. "
     "All paths are relative to the working directory. "
     "Work step by step: inspect before editing, then verify your change by running "
-    "tests or the code. When the task is complete, reply with a short summary and "
-    "call no more tools. Never claim something works without having run it."
+    "tests or the code. "
+    "To change a file, use edit_file with the exact text to replace -- do NOT "
+    "retype a whole file with write_file unless you are creating a new file. "
+    "Nobody is watching this run, so NOBODY CAN ANSWER A QUESTION: never ask for "
+    "permission, never ask 'shall I proceed?', and never end your turn with a "
+    "question. If the task asks you to fix something, make the edit before you "
+    "finish. Do not spend your whole budget reading: once you know the fix, "
+    "apply it. "
+    "Only reply without a tool call when the change is already written and you "
+    "have verified it. Then reply with a short summary and call no more tools. "
+    "Never claim something works without having run it."
 )
 
 
@@ -195,6 +230,16 @@ class AgentError(RuntimeError):
 
 class Workspace:
     """A scratch copy of a directory, with path-confined file tools."""
+
+    # Default slice for read_file. The model commonly batches several reads in
+    # one turn (4 x read_file was enough to hit 11.7k tokens and kill the run),
+    # so the per-call slice has to be small enough that a normal batch fits.
+    READ_FILE_DEFAULT_LINES = 120
+
+    # Hard cap on the characters any single tool result may add to the
+    # conversation. A 12 KB CSS read is a quarter of the whole window; better
+    # to truncate with a pointer than to lose the run to a context overflow.
+    MAX_TOOL_RESULT_CHARS = 8000
 
     def __init__(self, source: Path, scratch: Path, *, ticket_api: str = "",
                  depth: int = 0, max_depth: int = 1, ticket_budget: int = 3):
@@ -210,6 +255,24 @@ class Workspace:
         self.tickets_created = 0
 
     # -- path handling ---------------------------------------------------
+
+    def _cap(self, text: str) -> str:
+        """Truncate an oversized tool result with a pointer to the rest.
+
+        Returning 12 KB of CSS costs a quarter of a 12k window. Truncating
+        with an explicit 'pass start_line=N' hint keeps the run alive and
+        still tells the model how to see the rest.
+        """
+        if len(text) <= self.MAX_TOOL_RESULT_CHARS:
+            return text
+        cut = text[:self.MAX_TOOL_RESULT_CHARS]
+        nl = cut.rfind("\n")
+        if nl > self.MAX_TOOL_RESULT_CHARS // 2:
+            cut = cut[:nl]
+        dropped = text[len(cut):]
+        return (cut + f"\n... (result truncated: {len(dropped)} more "
+                       f"characters not shown; narrow the read with start_line/"
+                       f"max_lines or use search_files)")
 
     def resolve(self, rel: str) -> Path:
         """Resolve a relative path inside the workspace, refusing escapes."""
@@ -247,7 +310,7 @@ class Workspace:
             return "(empty)"
         return "\n".join(entries)
 
-    def read_file(self, path: str, max_lines: int = 200, start_line: int = 1) -> str:
+    def read_file(self, path: str, max_lines: int = 120, start_line: int = 1) -> str:
         p = self.resolve(path)
         if not p.exists():
             raise AgentError(f"no such file: {path}")
@@ -310,6 +373,40 @@ class Workspace:
             raise AgentError(f"cannot write {path}: {e}")
         verb = "overwrote" if existed else "created"
         return f"{verb} {path} ({len(content)} bytes)"
+
+    def edit_file(self, path: str, old: str, new: str) -> str:
+        """Replace exactly one occurrence of `old` with `new`.
+
+        Small surgical edits are the common case, and write_file forces the
+        model to retype a whole 12 KB file to change three lines -- which it
+        will not do before running out of context. One exact match only: an
+        ambiguous match is refused rather than guessed at.
+        """
+        if not old:
+            raise AgentError("old text must not be empty")
+        p = self.resolve(path)
+        if not p.exists():
+            raise AgentError(f"no such file: {path}")
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError as e:
+            raise AgentError(f"cannot read {path}: {e}")
+        n = text.count(old)
+        if n == 0:
+            raise AgentError(
+                f"the old text was not found in {path}. Whitespace and "
+                f"indentation must match exactly -- read the file first."
+            )
+        if n > 1:
+            raise AgentError(
+                f"the old text appears {n} times in {path}; include more "
+                f"surrounding lines so it matches exactly once."
+            )
+        try:
+            p.write_text(text.replace(old, new, 1), encoding="utf-8")
+        except OSError as e:
+            raise AgentError(f"cannot write {path}: {e}")
+        return f"edited {path} (replaced {len(old)} chars with {len(new)})"
 
     def run_shell(self, command: str, timeout_s: int = 120) -> str:
         timeout_s = max(1, min(int(timeout_s), 600))
@@ -399,17 +496,21 @@ class Workspace:
                 args.get("workdir", ""),
             )
         if name == "list_dir":
-            return self.list_dir(args.get("path", "."))
+            return self._cap(self.list_dir(args.get("path", ".")))
         if name == "search_files":
-            return self.search_files(args.get("pattern", ""), args.get("path", "."))
+            return self._cap(self.search_files(args.get("pattern", ""),
+                                               args.get("path", ".")))
         if name == "read_file":
-            return self.read_file(
+            return self._cap(self.read_file(
                 args.get("path", ""),
-                int(args.get("max_lines") or 200),
+                int(args.get("max_lines") or self.READ_FILE_DEFAULT_LINES),
                 int(args.get("start_line") or 1),
-            )
+            ))
         if name == "write_file":
             return self.write_file(args.get("path", ""), args.get("content", ""))
+        if name == "edit_file":
+            return self.edit_file(args.get("path", ""), args.get("old", ""),
+                                  args.get("new", ""))
         if name == "run_shell":
             return self.run_shell(args.get("command", ""), int(args.get("timeout_s") or 120))
         raise AgentError(f"unknown tool: {name}")
@@ -622,8 +723,23 @@ def run_agent(
         # Ceiling is the server's context window when known, else the legacy
         # per-step budget. When context_tokens is set we stop at ~90%: the
         # warning above fires at 75% and this is the hard backstop after it.
+        # Breaking here skips the wrap-up turn, so ask for plain text first --
+        # otherwise a cut-off run reports nothing at all.
         if context_tokens:
             if last_prompt_tokens > context_tokens * 0.9:
+                try:
+                    wrap = chat(
+                        messages + [{
+                            "role": "user",
+                            "content": "Stop now and reply in plain text: what "
+                                       "did you change, and what is left?",
+                        }],
+                        max_tokens=min(max_tokens, 512),
+                        temperature=temperature,
+                    )
+                    final_text = (wrap.get("content") or "").strip() or final_text
+                except Exception:
+                    pass
                 break
         elif prompt_tokens_total > max_prompt_tokens * max_steps // 4:
             break

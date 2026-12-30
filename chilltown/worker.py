@@ -176,6 +176,24 @@ class Worker:
             # Leave it done: the scratch tree and diff are still valid work.
             pass
 
+        # A run that never edited anything is not a success. It used to be
+        # recorded as 'done' with an empty diff and a summary that read like
+        # advice ("shall I proceed?"), which looks like work landed when none
+        # did. Say so plainly instead.
+        if not res["diff"].strip() and not (
+            {"write_file", "edit_file"}
+            & {c.get("tool") for c in (res.get("tool_calls") or [])}
+        ):
+            self.store.fail_agent(
+                job_id,
+                "no files were changed: the agent never called write_file "
+                f"(output: {(res['output'] or '').strip()[:160]!r})",
+                scratch=res["scratch"],
+                steps=res["steps"],
+                prompt_tokens=res.get("prompt_tokens") or None,
+            )
+            return
+
         self.store.finish_agent(
             job_id,
             output=res["output"] or "(no summary)",
